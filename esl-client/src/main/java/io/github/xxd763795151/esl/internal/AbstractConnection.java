@@ -138,18 +138,15 @@ public abstract class AbstractConnection implements EslConnection {
     @Override
     public CompletableFuture<EslMessage> send(EslCommand command) {
         Objects.requireNonNull(command, "command");
-        return withConnection(connection -> connection.send(command, reply -> {
-            if (reply.isContentType(ContentTypes.COMMAND_REPLY) && new CommandReply(reply).isOk()) {
-                sessionState.record(command);
-            }
-        }, Function.identity()));
+        return withConnection(connection -> connection.send(command, Function.identity()));
     }
 
     @Override
     public CompletableFuture<ApiResponse> api(String command, String arguments) {
         EslCommand.Api api = new EslCommand.Api(command, arguments);
-        return withConnection(connection -> connection.send(api,
-                reply -> new ApiResponse(api.describe(), reply.body())));
+        // FreeSWITCH can reject an API command before execution with a bodyless command/reply.
+        return withConnection(connection -> connection.send(api, reply -> new ApiResponse(api.describe(),
+                reply.isContentType(ContentTypes.COMMAND_REPLY) ? reply.replyText() : reply.body())));
     }
 
     @Override
@@ -226,10 +223,6 @@ public abstract class AbstractConnection implements EslConnection {
      */
     protected CompletableFuture<CommandReply> command(EslCommand command) {
         return withConnection(connection -> connection.send(command, reply -> {
-            if (new CommandReply(reply).isOk()) {
-                sessionState.record(command);
-            }
-        }, reply -> {
             CommandReply commandReply = new CommandReply(reply);
             if (!commandReply.isOk()) {
                 throw new CommandFailedException(command.describe(), commandReply.replyText());

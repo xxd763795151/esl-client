@@ -16,6 +16,7 @@ import io.github.xxd763795151.esl.exception.CommandFailedException;
 import io.github.xxd763795151.esl.exception.CommandTimeoutException;
 import io.github.xxd763795151.esl.exception.ConnectionClosedException;
 import io.github.xxd763795151.esl.exception.RudeRejectionException;
+import io.github.xxd763795151.esl.internal.EslFuture;
 import io.github.xxd763795151.esl.reconnect.DisconnectedCommandPolicy;
 import io.github.xxd763795151.esl.reconnect.ReconnectPolicy;
 import io.github.xxd763795151.esl.test.FakeFreeSwitch;
@@ -314,14 +315,54 @@ class InboundClientTest {
     @Test
     void commandsCanWaitForTheReconnect() throws Exception {
         connect(builder()
-                .reconnectPolicy(ReconnectPolicy.fixed(Duration.ofMillis(500)))
                 .disconnectedCommandPolicy(DisconnectedCommandPolicy.QUEUE_UNTIL_READY));
+        fs.greet(false);
         fs.awaitPeer(WAIT).close();
-        await().atMost(WAIT).until(() -> client.state() == ConnectionState.RECONNECTING);
+        FakePeer second = fs.awaitPeer(WAIT);
+        assertThat(client.state()).isEqualTo(ConnectionState.RECONNECTING);
 
         CompletableFuture<ApiResponse> queued = client.api("echo", "queued");
+        CompletableFuture<Boolean> onIoThread = queued.thenApply(reply -> EslFuture.isIoThread());
+        second.send("Content-Type: auth/request\n\n");
 
+        assertThat(onIoThread.get(5, TimeUnit.SECONDS)).isFalse();
         assertThat(queued.get(5, TimeUnit.SECONDS).body()).isEqualTo("queued");
+    }
+
+    @Test
+    void queuedCommandTimeoutCompletesOffTheIoThread() throws Exception {
+        fs.greet(false);
+        client = builder().disconnectedCommandPolicy(DisconnectedCommandPolicy.QUEUE_UNTIL_READY)
+                .commandTimeout(Duration.ofMillis(300)).connectTimeout(WAIT).build();
+        client.connect();
+        FakePeer peer = fs.awaitPeer(WAIT);
+
+        CompletableFuture<ApiResponse> queued = client.api("status");
+        CompletableFuture<ApiResponse> retry = queued.exceptionally(error -> {
+            assertThat(EslFuture.isIoThread()).isFalse();
+            var next = client.api("echo", "retry");
+            peer.send("Content-Type: auth/request\n\n");
+            return next.join();
+        });
+
+        assertThat(retry.get(5, TimeUnit.SECONDS).body()).isEqualTo("retry");
+        assertThat(peer.receivedLines()).containsExactly("auth ClueCon", "api echo retry");
+        assertThatThrownBy(() -> queued.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(CommandTimeoutException.class);
+    }
+
+    @Test
+    void failedHandshakeFailsQueuedCommandsOffTheIoThread() throws Exception {
+        fs.greet(false);
+        client = builder().disconnectedCommandPolicy(DisconnectedCommandPolicy.QUEUE_UNTIL_READY).build();
+        client.connect();
+        FakePeer peer = fs.awaitPeer(WAIT);
+        CompletableFuture<ApiResponse> queued = client.api("status");
+        CompletableFuture<Boolean> onIoThread = queued.handle((reply, error) -> EslFuture.isIoThread());
+
+        peer.close();
+
+        assertThat(onIoThread.get(5, TimeUnit.SECONDS)).isFalse();
+        assertThatThrownBy(() -> queued.get(5, TimeUnit.SECONDS)).hasCauseInstanceOf(ConnectionClosedException.class);
     }
 
     @Test
@@ -374,7 +415,7 @@ class InboundClientTest {
     @Test
     void stateIsRecordedInReplyOrderWhateverOrderWorkersRunIn() throws Exception {
         HeldExecutor worker = new HeldExecutor();
-        try (EslResources resources = EslResources.builder().workerExecutor(worker).build()) {
+        try (EslResources resources = EslResources.builder().completionExecutor(worker).build()) {
             connect(builder().resources(resources));
             FakePeer first = fs.awaitPeer(WAIT);
             worker.holding = true;

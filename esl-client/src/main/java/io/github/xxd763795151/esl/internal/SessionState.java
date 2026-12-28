@@ -4,6 +4,7 @@ import io.github.xxd763795151.esl.command.EslCommand;
 import io.github.xxd763795151.esl.command.LogLevel;
 import io.github.xxd763795151.esl.event.EventFormat;
 import io.github.xxd763795151.esl.event.EventNames;
+import io.github.xxd763795151.esl.protocol.HeaderNames;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -46,7 +47,8 @@ public final class SessionState {
             } else if (delete.value() == null) {
                 filters.removeIf(entry -> entry.getKey().equalsIgnoreCase(delete.header()));
             } else {
-                filters.remove(Map.entry(delete.header(), delete.value()));
+                filters.removeIf(entry -> entry.getKey().equalsIgnoreCase(delete.header())
+                        && entry.getValue().equals(delete.value()));
             }
         } else if (command instanceof EslCommand.Log log) {
             logLevel = log.level();
@@ -102,6 +104,76 @@ public final class SessionState {
 
     public synchronized boolean myEventsEnabled() {
         return myEvents;
+    }
+
+    /** Whether the active server-side filters admit the events required by an operation. */
+    public enum Delivery { ALLOWED, BLOCKED, UNKNOWN }
+
+    public synchronized Delivery jobDelivery(String jobUuid) {
+        return delivery(EventNames.BACKGROUND_JOB, null, jobUuid);
+    }
+
+    public synchronized Delivery executeDelivery(String uuid) {
+        Delivery completed = delivery(EventNames.CHANNEL_EXECUTE_COMPLETE, uuid, null);
+        if (completed != Delivery.ALLOWED) {
+            return completed;
+        }
+        // A successful execution can still finish when only the early hangup notification is hidden.
+        return delivery(EventNames.CHANNEL_HANGUP_COMPLETE, uuid, null) == Delivery.ALLOWED
+                ? Delivery.ALLOWED : Delivery.UNKNOWN;
+    }
+
+    // mod_event_socket requires at least one positive match. A matching exclusion overrides it.
+    // Leave regexes and headers only known to FreeSWITCH to the server, with a bounded wait.
+    private Delivery delivery(String event, String uuid, String jobUuid) {
+        if (filters.isEmpty()) {
+            return Delivery.ALLOWED;
+        }
+        boolean matched = false;
+        boolean possibleMatch = false;
+        boolean possibleExclusion = false;
+        for (Map.Entry<String, String> filter : filters) {
+            String header = filter.getKey();
+            String value = filter.getValue();
+            boolean positive = true;
+            int start = 0;
+            while (start < value.length()) {
+                char prefix = value.charAt(start);
+                if (prefix == '+' || prefix == '-') {
+                    positive = prefix == '+';
+                } else if (prefix != ' ') {
+                    break;
+                }
+                start++;
+            }
+            String actual;
+            if (HeaderNames.EVENT_NAME.equalsIgnoreCase(header)) {
+                actual = event;
+            } else if (HeaderNames.UNIQUE_ID.equalsIgnoreCase(header)) {
+                actual = uuid;
+            } else if (HeaderNames.JOB_UUID.equalsIgnoreCase(header)) {
+                actual = jobUuid;
+            } else {
+                possibleMatch |= positive;
+                possibleExclusion |= !positive;
+                continue;
+            }
+            if (actual == null) {
+                continue;
+            }
+            if (value.startsWith("/")) {
+                possibleMatch = true;
+            } else if (actual.equalsIgnoreCase(value.substring(start))) {
+                if (!positive) {
+                    return Delivery.BLOCKED;
+                }
+                matched = true;
+            }
+        }
+        if (matched && !possibleExclusion) {
+            return Delivery.ALLOWED;
+        }
+        return matched || possibleMatch ? Delivery.UNKNOWN : Delivery.BLOCKED;
     }
 
     public synchronized void clear() {

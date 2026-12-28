@@ -6,7 +6,8 @@ import java.time.Duration;
 import java.util.Objects;
 
 /**
- * Per-connection timing settings. A zero duration disables the corresponding timeout.
+ * Per-connection timing settings. A zero duration disables the configured timeout. If event filters may
+ * hide a completion or hangup, otherwise unlimited event waits have a five-minute safety timeout.
  *
  * @param commandTimeout  time to wait for the reply of a command
  * @param jobTimeout      time to wait for the {@code BACKGROUND_JOB} of a {@code bgapi}

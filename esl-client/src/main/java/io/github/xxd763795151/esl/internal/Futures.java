@@ -35,12 +35,21 @@ public final class Futures {
                 }
             };
             try {
-                executor.execute(completion);
+                executor.execute(() -> completeOffIoThread(completion));
             } catch (RejectedExecutionException e) {
-                completion.run();
+                completeOffIoThread(completion);
             }
         });
         return target;
+    }
+
+    // A custom executor can reject the task or run it inline under load (CallerRunsPolicy).
+    private static void completeOffIoThread(Runnable completion) {
+        if (EslFuture.isIoThread()) {
+            CompletableFuture.runAsync(completion);
+        } else {
+            completion.run();
+        }
     }
 
     /** Strips the {@link CompletionException} / {@link ExecutionException} wrappers. */

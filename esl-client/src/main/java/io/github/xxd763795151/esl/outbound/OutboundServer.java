@@ -145,7 +145,7 @@ public final class OutboundServer implements AutoCloseable {
                     resources.transportName());
             started.complete(null);
         });
-        return Futures.relay(started, Function.identity(), resources.worker());
+        return Futures.relay(started, Function.identity(), resources.completions());
     }
 
     private void accept(Channel channel) {
@@ -198,7 +198,7 @@ public final class OutboundServer implements AutoCloseable {
         Objects.requireNonNull(timeout, "timeout");
         State previous = state.getAndUpdate(s -> s == State.STOPPED ? s : State.STOPPING);
         if (previous == State.STOPPING || previous == State.STOPPED) {
-            return Futures.relay(terminated, Function.identity(), resources.worker());
+            return Futures.relay(terminated, Function.identity(), resources.completions());
         }
         long deadline = System.nanoTime() + timeout.toNanos();
         log.info("{}: shutting down, {} active session(s)", this, sessions.size());
@@ -235,7 +235,7 @@ public final class OutboundServer implements AutoCloseable {
                     log.info("{}: stopped", this);
                     terminated.complete(null);
                 });
-        return Futures.relay(terminated, Function.identity(), resources.worker());
+        return Futures.relay(terminated, Function.identity(), resources.completions());
     }
 
     private CompletableFuture<Void> allClosed() {
@@ -309,6 +309,10 @@ public final class OutboundServer implements AutoCloseable {
 
     Executor worker() {
         return resources.worker();
+    }
+
+    Executor completions() {
+        return resources.completions();
     }
 
     EslMetrics metrics() {

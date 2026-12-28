@@ -68,7 +68,7 @@ public record EslProperties(@DefaultValue Inbound inbound, Map<String, Inbound> 
      * @param connectTimeout            TCP connect and auth/request timeout
      * @param commandTimeout            reply timeout of a command
      * @param jobTimeout                timeout of a {@code bgapi} job
-     * @param executeTimeout            timeout of an awaited application execution, 0 = until hangup
+     * @param executeTimeout            execution timeout, 0 = until hangup (5m if filters may hide events)
      * @param idleTimeout               read idle time before a liveness probe, 0 = off
      * @param shutdownTimeout           graceful close timeout
      * @param startupWait               how long application startup waits for the first connection
@@ -189,7 +189,7 @@ public record EslProperties(@DefaultValue Inbound inbound, Map<String, Inbound> 
      * @param maxSessions        concurrent session limit, 0 = unlimited
      * @param commandTimeout     reply timeout of a command
      * @param jobTimeout         timeout of a {@code bgapi} job
-     * @param executeTimeout     timeout of an awaited application execution, 0 = until hangup
+     * @param executeTimeout     execution timeout, 0 = until hangup (5m if filters may hide events)
      * @param shutdownTimeout    graceful shutdown timeout (waits for active calls)
      */
     public record Outbound(

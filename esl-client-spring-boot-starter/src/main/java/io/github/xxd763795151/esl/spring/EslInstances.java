@@ -35,14 +35,18 @@ final class EslInstances {
         return inbounds;
     }
 
+    private static Map<String, EslProperties.Outbound> configuredOutbounds(Environment environment) {
+        return Binder.get(environment).bind("esl.outbounds", Bindable.mapOf(String.class, EslProperties.Outbound.class))
+                .orElse(Map.of());
+    }
+
     static Map<String, EslProperties.Outbound> outbounds(Environment environment) {
         Map<String, EslProperties.Outbound> outbounds = new LinkedHashMap<>();
-        Binder.get(environment).bind("esl.outbounds", Bindable.mapOf(String.class, EslProperties.Outbound.class))
-                .ifBound(bound -> bound.forEach((key, outbound) -> {
-                    if (outbound.enabled()) {
-                        outbounds.put(key, outbound);
-                    }
-                }));
+        configuredOutbounds(environment).forEach((key, outbound) -> {
+            if (outbound.enabled()) {
+                outbounds.put(key, outbound);
+            }
+        });
         return outbounds;
     }
 
@@ -114,7 +118,8 @@ final class EslInstances {
             if (StringUtils.hasText(environment.getProperty("esl.outbound.handler"))) {
                 return ConditionOutcome.match("esl.outbound.handler is set");
             }
-            return outbounds(environment).isEmpty()
+            // Disabling every named server must not implicitly start the default listener.
+            return configuredOutbounds(environment).isEmpty()
                     ? ConditionOutcome.match("no esl.outbounds entry")
                     : ConditionOutcome.noMatch("esl.outbounds entries exist and esl.outbound.handler is not set");
         }

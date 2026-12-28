@@ -1,7 +1,8 @@
 package io.github.xxd763795151.esl.exception;
 
 /**
- * FreeSWITCH answered a command with an error ({@code -ERR ...}).
+ * FreeSWITCH rejected a command, or the client rejected it before sending because event filters
+ * would prevent it from receiving the result.
  */
 public class CommandFailedException extends EslException {
 
@@ -19,7 +20,7 @@ public class CommandFailedException extends EslException {
         return command;
     }
 
-    /** The error text returned by FreeSWITCH. */
+    /** The error text returned by FreeSWITCH or the reason for a local rejection. */
     public String reply() {
         return reply;
     }

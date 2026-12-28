@@ -114,6 +114,46 @@ class EslAutoConfigurationTest {
     }
 
     @Test
+    void disablingTheOnlyNamedOutboundDoesNotStartTheDefaultServer() {
+        runner.withUserConfiguration(HandlerConfiguration.class)
+                .withPropertyValues("esl.outbounds.ivr.enabled=false",
+                        "esl.outbound.host=127.0.0.1", "esl.outbound.port=0")
+                .run(context -> {
+                    assertThat(context).doesNotHaveBean(OutboundServer.class);
+                    assertThat(context).doesNotHaveBean(OutboundServerLifecycle.class);
+                    assertThat(context).doesNotHaveBean("eslOutboundsHealthContributor");
+                });
+    }
+
+    @Test
+    void disablingAllNamedOutboundsDoesNotRequireAUniqueHandler() {
+        runner.withUserConfiguration(TwoHandlersConfiguration.class)
+                .withPropertyValues(
+                        "esl.outbounds.ivr.enabled=false", "esl.outbounds.ivr.handler=ivrHandler",
+                        "esl.outbounds.queue.enabled=false", "esl.outbounds.queue.handler=queueHandler")
+                .run(context -> {
+                    assertThat(context).hasNotFailed();
+                    assertThat(context).doesNotHaveBean(OutboundServer.class);
+                    assertThat(context.getBean(EslClients.class).outbounds()).isEmpty();
+                });
+    }
+
+    @Test
+    void explicitDefaultHandlerStillStartsTheServerWhenNamedOutboundsAreDisabled() {
+        runner.withUserConfiguration(TwoHandlersConfiguration.class)
+                .withPropertyValues("esl.outbounds.ivr.enabled=false", "esl.outbound.handler=queueHandler",
+                        "esl.outbound.host=127.0.0.1", "esl.outbound.port=0", "esl.outbound.shutdown-timeout=2s")
+                .run(context -> {
+                    assertThat(context).hasSingleBean(OutboundServer.class);
+                    OutboundServer server = context.getBean("eslOutboundServer", OutboundServer.class);
+                    FakePeer peer = fs.dialOutbound(server.localAddress().getPort(), Map.of("Unique-ID", "call-1"));
+                    RecordingHandler queue = context.getBean("queueHandler", RecordingHandler.class);
+                    await().atMost(WAIT).until(() -> queue.calls.contains("call-1"));
+                    peer.close();
+                });
+    }
+
+    @Test
     void connectsNamedInboundClientsAndRoutesListenersByClient() {
         try (FakeFreeSwitch fs2 = FakeFreeSwitch.start()) {
             runner.withUserConfiguration(NamedListenerConfiguration.class, MetricsConfiguration.class)

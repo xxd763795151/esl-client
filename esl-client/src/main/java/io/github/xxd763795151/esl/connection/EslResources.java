@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * Threads used by clients and servers: a Netty I/O event loop group and a worker executor for listeners and
- * future completions.
+ * Threads used by clients and servers: a Netty I/O group, workers for listeners and call scripts, and
+ * an executor for future completions. The default elastic pool can handle both kinds of work.
  * <p>
  * Each client/server creates and owns its own instance by default and releases it on close. To run many
  * clients on the same threads, create one instance, pass it to every builder, and close it yourself after the
@@ -38,6 +38,7 @@ public final class EslResources implements AutoCloseable {
     private final EventLoopGroup ioGroup;
     private final Transports.Transport transport;
     private final Executor worker;
+    private final Executor completions;
     private final ExecutorService ownedWorker;
     private final AtomicBoolean shutdown = new AtomicBoolean();
     private final CompletableFuture<Void> terminationFuture = new CompletableFuture<>();
@@ -46,15 +47,17 @@ public final class EslResources implements AutoCloseable {
         this.transport = Transports.select(builder.transportType);
         ThreadFactory ioThreads = new DefaultThreadFactory(builder.threadNamePrefix + "-io", true);
         this.ioGroup = new MultiThreadIoEventLoopGroup(builder.ioThreads, ioThreads, transport.ioHandlerFactory());
-        if (builder.worker != null) {
-            this.worker = builder.worker;
+        // A bounded user pool may have every thread waiting in join(). Completing those futures
+        // must never require a free thread in that pool.
+        if (builder.worker != null && builder.completions != null) {
             this.ownedWorker = null;
         } else {
             this.ownedWorker = builder.virtualThreads
                     ? virtualThreadExecutor(builder.threadNamePrefix + "-worker")
                     : cachedExecutor(builder.threadNamePrefix + "-worker");
-            this.worker = ownedWorker;
         }
+        this.worker = builder.worker != null ? builder.worker : ownedWorker;
+        this.completions = builder.completions != null ? builder.completions : ownedWorker;
     }
 
     public static EslResources create() {
@@ -71,6 +74,11 @@ public final class EslResources implements AutoCloseable {
 
     public Executor worker() {
         return worker;
+    }
+
+    /** Executor that completes user futures, independent of any custom listener pool. */
+    public Executor completions() {
+        return completions;
     }
 
     public Class<? extends SocketChannel> socketChannelClass() {
@@ -184,6 +192,7 @@ public final class EslResources implements AutoCloseable {
         private int ioThreads = Math.min(4, Runtime.getRuntime().availableProcessors());
         private TransportType transportType = TransportType.AUTO;
         private Executor worker;
+        private Executor completions;
         private boolean virtualThreads;
         private String threadNamePrefix = "esl";
 
@@ -204,13 +213,22 @@ public final class EslResources implements AutoCloseable {
             return this;
         }
 
-        /** Uses the given executor for listeners and completions. It is not shut down by these resources. */
+        /** Uses the given executor for listeners and call scripts. The caller owns this executor. */
         public Builder workerExecutor(Executor worker) {
             this.worker = Objects.requireNonNull(worker, "worker");
             return this;
         }
 
-        /** Runs listeners and completions on virtual threads (Java 21+). */
+        /**
+         * Overrides the elastic executor for future completions. The caller owns this executor. It must run
+         * tasks off the I/O thread and have capacity for nested calls if completion callbacks use join().
+         */
+        public Builder completionExecutor(Executor completions) {
+            this.completions = Objects.requireNonNull(completions, "completions");
+            return this;
+        }
+
+        /** Uses virtual threads for the built-in pool (Java 21+). */
         public Builder virtualThreads(boolean virtualThreads) {
             this.virtualThreads = virtualThreads;
             return this;
@@ -222,6 +240,9 @@ public final class EslResources implements AutoCloseable {
         }
 
         public EslResources build() {
+            if (worker != null && worker == completions) {
+                throw new IllegalArgumentException("Use separate executors for listeners and future completions");
+            }
             return new EslResources(this);
         }
     }

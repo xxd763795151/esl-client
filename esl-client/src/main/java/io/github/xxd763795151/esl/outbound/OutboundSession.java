@@ -56,7 +56,8 @@ public final class OutboundSession extends AbstractConnection {
         super(new EventDispatcher(server.dispatchOptions().withMode(DispatchMode.SEQUENTIAL), server.worker(),
                 server.metrics()), server.worker(), server.metrics());
         this.server = server;
-        this.connection = new ChannelConnection(channel, server.connectionSettings(), worker, metrics, new Callbacks());
+        this.connection = new ChannelConnection(channel, server.connectionSettings(), sessionState,
+                server.completions(), metrics, new Callbacks());
         dispatcher.setReadGate(() -> channel.eventLoop().execute(
                 () -> channel.config().setAutoRead(!dispatcher.isReadPaused())));
         OutboundSessionHandler handler = server.handler();
@@ -177,7 +178,7 @@ public final class OutboundSession extends AbstractConnection {
      * expired with listeners still busy (they keep running, but the session no longer counts as active).
      */
     public CompletableFuture<Void> closeFuture() {
-        return Futures.relay(terminated, Function.identity(), worker);
+        return Futures.relay(terminated, Function.identity(), server.completions());
     }
 
     // ------------------------------------------------------------------ session commands
@@ -250,7 +251,7 @@ public final class OutboundSession extends AbstractConnection {
         if (closeDeadline.compareAndSet(null, System.nanoTime() + timeout.toNanos())) {
             connection.closeGracefully(Duration.ofNanos(timeout.toNanos() * 3 / 4));
         }
-        return Futures.relay(terminated, Function.identity(), worker);
+        return Futures.relay(terminated, Function.identity(), server.completions());
     }
 
     private static long remaining(long deadline) {

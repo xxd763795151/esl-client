@@ -173,7 +173,7 @@ public final class InboundClient extends AbstractConnection {
             registerShutdownHook();
             attempt();
         }
-        return Futures.relay(initialConnect, Function.identity(), worker);
+        return Futures.relay(initialConnect, Function.identity(), resources.completions());
     }
 
     private void attempt() {
@@ -200,7 +200,8 @@ public final class InboundClient extends AbstractConnection {
         Bootstrap attemptBootstrap = bootstrap.clone().handler(new ChannelInitializer<Channel>() {
             @Override
             protected void initChannel(Channel channel) {
-                holder.set(new ChannelConnection(channel, settings, worker, metrics, new Callbacks(authRequest)));
+                holder.set(new ChannelConnection(channel, settings, sessionState, resources.completions(), metrics,
+                        new Callbacks(authRequest)));
             }
         });
         log.debug("{}: connecting to {}", this, describe(address));
@@ -341,11 +342,11 @@ public final class InboundClient extends AbstractConnection {
     }
 
     private <T> CompletableFuture<T> enqueue(Function<ChannelConnection, CompletableFuture<T>> action) {
-        EslFuture<T> result = new EslFuture<>();
+        CompletableFuture<T> result = new CompletableFuture<>();
         QueuedCommand command = new QueuedCommand(
                 connection -> action.apply(connection).whenComplete((value, error) -> {
                     if (error != null) {
-                        result.completeExceptionally(Futures.unwrap(error));
+                        result.completeExceptionally(error);
                     } else {
                         result.complete(value);
                     }
@@ -377,7 +378,8 @@ public final class InboundClient extends AbstractConnection {
         if (state() == ConnectionState.READY) {
             flushQueued();
         }
-        return result;
+        // Expiry and connection failure can complete the queue entry directly on the event loop.
+        return Futures.relay(result, Function.identity(), resources.completions());
     }
 
     private void flushQueued() {
@@ -423,7 +425,7 @@ public final class InboundClient extends AbstractConnection {
     private CompletableFuture<Void> shutdown(Duration timeout, Throwable cause) {
         ConnectionState previous = moveTo(ConnectionState.CLOSING, cause);
         if (previous == ConnectionState.CLOSING || previous == ConnectionState.CLOSED) {
-            return Futures.relay(terminated, Function.identity(), worker);
+            return Futures.relay(terminated, Function.identity(), resources.completions());
         }
         long deadline = System.nanoTime() + timeout.toNanos();
         ScheduledFuture<?> task = reconnectTask;
@@ -461,7 +463,7 @@ public final class InboundClient extends AbstractConnection {
                     log.info("{}: closed", this);
                     terminated.complete(null);
                 });
-        return Futures.relay(terminated, Function.identity(), worker);
+        return Futures.relay(terminated, Function.identity(), resources.completions());
     }
 
     private static String describe(InetSocketAddress address) {
@@ -606,11 +608,7 @@ public final class InboundClient extends AbstractConnection {
 
         @Override
         public CompletableFuture<EslMessage> send(EslCommand command) {
-            return connection.send(command, reply -> {
-                if (new CommandReply(reply).isOk()) {
-                    sessionState.record(command);
-                }
-            }, Function.identity());
+            return connection.send(command, Function.identity());
         }
     }
 
@@ -727,7 +725,10 @@ public final class InboundClient extends AbstractConnection {
             return this;
         }
 
-        /** Upper bound for awaited application executions; zero (default) waits until completion or hangup. */
+        /**
+         * Upper bound for awaited application executions. Zero (default) waits until completion or hangup,
+         * with a five-minute fallback when server-side filters may suppress those events.
+         */
         public Builder executeTimeout(Duration executeTimeout) {
             this.executeTimeout = Objects.requireNonNull(executeTimeout, "executeTimeout");
             return this;

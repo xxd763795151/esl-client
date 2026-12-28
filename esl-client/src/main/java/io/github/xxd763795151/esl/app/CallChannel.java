@@ -125,7 +125,7 @@ public final class CallChannel {
      */
     public CompletableFuture<String> playAndGetDigits(PlayAndGetDigits options) {
         return execute("play_and_get_digits", options.toArgument())
-                .thenApply(result -> emptyToNull(result.variable(options.variable())));
+                .thenApply(result -> collectedDigits(result, options.variable(), options.minDigits()));
     }
 
     /**
@@ -137,7 +137,17 @@ public final class CallChannel {
         String variable = PlayAndGetDigits.DEFAULT_VARIABLE;
         String arg = minDigits + " " + maxDigits + ' ' + prompt + ' ' + variable + ' ' + timeout.toMillis() + ' '
                 + (terminators == null || terminators.isEmpty() ? "none" : terminators);
-        return execute("read", arg).thenApply(result -> emptyToNull(result.variable(variable)));
+        return execute("read", arg).thenApply(result -> collectedDigits(result, variable, minDigits));
+    }
+
+    private static String collectedDigits(ExecuteResult result, String variable, int minDigits) {
+        // FreeSWITCH can leave partial digits on failure. A timeout can still yield enough digits.
+        String digits = result.variable(variable);
+        if (digits == null || digits.isEmpty() || digits.length() < minDigits
+                || "failure".equalsIgnoreCase(result.variable("read_result"))) {
+            return null;
+        }
+        return digits;
     }
 
     /** {@code record <path> [max seconds] [silence threshold] [silence hits]}. */
@@ -221,11 +231,8 @@ public final class CallChannel {
 
     /** Whether the channel still exists ({@code uuid_exists}). */
     public CompletableFuture<Boolean> exists() {
-        return connection.api("uuid_exists", uuid).thenApply(response -> "true".equals(response.trimmed()));
-    }
-
-    private static String emptyToNull(String value) {
-        return value == null || value.isEmpty() ? null : value;
+        return connection.api("uuid_exists", uuid).thenApply(ApiResponse::orThrow)
+                .thenApply(response -> "true".equals(response.trimmed()));
     }
 
     @Override

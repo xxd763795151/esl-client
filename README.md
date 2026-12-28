@@ -83,6 +83,8 @@ server.shutdownGracefully(Duration.ofSeconds(30)).join();   // 停止接入新�
 - 通话先挂断时，future 以 `ChannelHangupException` 失败。
 - 支持 `event-lock`、`async`、`loops`。参数过长或包含多行时自动改用 body 发送（`content-length`）。
 - 所需事件会自动订阅：inbound 订阅 `CHANNEL_EXECUTE_COMPLETE`/`CHANNEL_HANGUP_COMPLETE`，outbound 使用 `myevents`。
+- 自动订阅会保留服务端的 `filter` 规则。如果规则明确屏蔽了 `CHANNEL_EXECUTE_COMPLETE` 或 `BACKGROUND_JOB`，对应的等待式 APP 调用或 `bgapi` 会在发送业务命令前以 `CommandFailedException` 失败。`fireAndForget()` 只等命令应答，不受此限制。
+- 对于正则、依赖通道变量的过滤器或只能收到执行完成事件而收不到挂断事件的情况，客户端无法保证收到结果。此时若 `executeTimeout` 或 `jobTimeout` 为零，会使用 5 分钟的保护超时。执行中修改过滤规则也会检查正在等待的任务。长通话可显式配置更长的 `executeTimeout`。超时只结束客户端等待，已发送的命令仍可能执行。
 
 ```java
 CallChannel call = client.channel(uuid);                // inbound 也能控制任意通道
@@ -131,6 +133,7 @@ policy.withMaxAttempts(5);  policy.retryingAllFailures();   // 组合
 ## 线程模型与背压
 
 - 解码在 Netty I/O 线程完成，监听器在工作线程执行。工作线程默认是可伸缩的守护线程池，也可以换成你自己的 executor 或虚拟线程（Java 21+，`EslResources.builder().virtualThreads(true)`）。
+- 自定义 `workerExecutor` 负责监听器和通话脚本，命令结果及超时通过内置可伸缩线程池交付，避免所有工作线程阻塞在 `join()` 时无人处理结果。也可通过 `completionExecutor` 单独指定处理结果的线程池。自定义线程池由调用方关闭。
 - `DispatchMode`：`PER_CHANNEL_ORDERED`（默认，同一通话按 `Unique-ID` 严格有序，不同通话并行）、`SEQUENTIAL`、`UNORDERED`。
 - 背压：积压超过高水位时暂停读 socket（`PAUSE_READ`，默认），低于低水位时恢复；也可以改为丢弃并计数（`DROP`）。
 - 多个客户端可以共享一套 `EslResources`。传输层自动选择 epoll/kqueue（需要在 classpath 中加入对应 native 包），否则使用 NIO。

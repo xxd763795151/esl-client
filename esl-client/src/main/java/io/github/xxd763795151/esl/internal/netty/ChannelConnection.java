@@ -16,9 +16,12 @@ import io.github.xxd763795151.esl.exception.RudeRejectionException;
 import io.github.xxd763795151.esl.internal.ConnectionSettings;
 import io.github.xxd763795151.esl.internal.EslFuture;
 import io.github.xxd763795151.esl.internal.Futures;
+import io.github.xxd763795151.esl.internal.SessionState;
+import io.github.xxd763795151.esl.internal.SessionState.Delivery;
 import io.github.xxd763795151.esl.internal.codec.EslCommandEncoder;
 import io.github.xxd763795151.esl.internal.codec.EslFrameDecoder;
 import io.github.xxd763795151.esl.metrics.EslMetrics;
+import io.github.xxd763795151.esl.protocol.ContentTypes;
 import io.github.xxd763795151.esl.protocol.EslMessage;
 import io.github.xxd763795151.esl.protocol.HeaderNames;
 import io.netty.channel.Channel;
@@ -40,7 +43,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -51,6 +53,7 @@ import java.util.function.Function;
 public final class ChannelConnection implements ProtocolListener {
 
     private static final Logger log = LoggerFactory.getLogger(ChannelConnection.class);
+    private static final Duration FILTERED_EVENT_TIMEOUT = Duration.ofMinutes(5);
 
     /** Owner hooks; all invoked on the channel's event loop and must not block. */
     public interface Callbacks {
@@ -74,7 +77,8 @@ public final class ChannelConnection implements ProtocolListener {
 
     private final Channel channel;
     private final ConnectionSettings settings;
-    private final Executor worker;
+    private final SessionState sessionState;
+    private final Executor completions;
     private final EslMetrics metrics;
     private final Callbacks callbacks;
     private final EslProtocolHandler handler;
@@ -88,11 +92,12 @@ public final class ChannelConnection implements ProtocolListener {
     /**
      * Installs the ESL pipeline on {@code channel}. Call from a {@code ChannelInitializer}.
      */
-    public ChannelConnection(Channel channel, ConnectionSettings settings, Executor worker, EslMetrics metrics,
-                             Callbacks callbacks) {
+    public ChannelConnection(Channel channel, ConnectionSettings settings, SessionState sessionState,
+                             Executor completions, EslMetrics metrics, Callbacks callbacks) {
         this.channel = Objects.requireNonNull(channel, "channel");
         this.settings = Objects.requireNonNull(settings, "settings");
-        this.worker = Objects.requireNonNull(worker, "worker");
+        this.sessionState = Objects.requireNonNull(sessionState, "sessionState");
+        this.completions = Objects.requireNonNull(completions, "completions");
         this.metrics = Objects.requireNonNull(metrics, "metrics");
         this.callbacks = Objects.requireNonNull(callbacks, "callbacks");
         this.handler = new EslProtocolHandler(this, metrics);
@@ -158,28 +163,25 @@ public final class ChannelConnection implements ProtocolListener {
         return pending.promise();
     }
 
-    /** Sends a user command and maps the reply on a worker thread. */
+    /** Records successful state changes in wire order, then maps the reply off the event loop. */
     public <T> CompletableFuture<T> send(EslCommand command, Function<EslMessage, T> mapper) {
-        return send(command, reply -> { }, mapper);
-    }
-
-    /**
-     * Like {@link #send(EslCommand, Function)}, but first hands the reply to {@code onReply} on the event loop,
-     * in reply order (worker threads would reorder it). For bookkeeping only: it must not block.
-     */
-    public <T> CompletableFuture<T> send(EslCommand command, Consumer<EslMessage> onReply,
-                                         Function<EslMessage, T> mapper) {
         if (closing.get()) {
             return EslFuture.failed(new ConnectionClosedException("Connection is closing", closeCause));
         }
         PendingCommand pending = new PendingCommand(command, settings.commandTimeout());
         // attached before the write, so it runs on the event loop that completes the promise with the reply
         CompletableFuture<EslMessage> replied = pending.promise().thenApply(reply -> {
-            onReply.accept(reply);
+            if (reply.isContentType(ContentTypes.COMMAND_REPLY) && new CommandReply(reply).isOk()) {
+                sessionState.record(command);
+                if (command instanceof EslCommand.Filter || command instanceof EslCommand.FilterDelete) {
+                    boundFilteredWaits(jobs, settings.jobTimeout());
+                    boundFilteredWaits(executes, settings.executeTimeout());
+                }
+            }
             return reply;
         });
         write(pending);
-        return Futures.relay(replied, mapper, worker);
+        return Futures.relay(replied, mapper, completions);
     }
 
     private void write(PendingCommand pending) {
@@ -202,30 +204,8 @@ public final class ChannelConnection implements ProtocolListener {
      * client chosen Job-UUID <em>before</em> the command is written, so the event can never arrive first.
      */
     public CompletableFuture<BackgroundJobResult> bgapi(EslCommand.BgApi command) {
-        PendingJob job = new PendingJob(command);
-        jobs.put(command.jobUuid(), job);
-        if (!settings.jobTimeout().isZero()) {
-            job.timeoutTask = channel.eventLoop().schedule(() -> {
-                if (jobs.remove(command.jobUuid(), job)) {
-                    job.future.completeExceptionally(new CommandTimeoutException(
-                            "Background job " + command.jobUuid() + " (" + command.describe() + ")",
-                            settings.jobTimeout()));
-                }
-            }, settings.jobTimeout().toNanos(), TimeUnit.NANOSECONDS);
-        }
-        sendRaw(command).whenComplete((reply, error) -> {
-            Throwable failure = error;
-            if (failure == null) {
-                CommandReply commandReply = new CommandReply(reply);
-                if (!commandReply.isOk()) {
-                    failure = new CommandFailedException(command.describe(), commandReply.replyText());
-                }
-            }
-            if (failure != null && jobs.remove(command.jobUuid(), job)) {
-                job.fail(failure);
-            }
-        });
-        return Futures.relay(job.future, Function.identity(), worker);
+        return sendAwaited(command, new PendingJob(command), jobs, command.jobUuid(),
+                EventNames.BACKGROUND_JOB, settings.jobTimeout());
     }
 
     /**
@@ -245,29 +225,62 @@ public final class ChannelConnection implements ProtocolListener {
                 return new ExecuteResult(uuid, execute.application(), eventUuid, null);
             });
         }
-        PendingExecute pending = new PendingExecute(uuid, execute.application(), eventUuid);
-        executes.put(eventUuid, pending);
-        if (!settings.executeTimeout().isZero()) {
-            pending.timeoutTask = channel.eventLoop().schedule(() -> {
-                if (executes.remove(eventUuid, pending)) {
-                    pending.future.completeExceptionally(new CommandTimeoutException(
-                            "Execution of " + execute.application() + " on " + uuid, settings.executeTimeout()));
-                }
-            }, settings.executeTimeout().toNanos(), TimeUnit.NANOSECONDS);
+        return sendAwaited(message, new PendingExecute(uuid, execute.application(), eventUuid), executes, eventUuid,
+                EventNames.CHANNEL_EXECUTE_COMPLETE, settings.executeTimeout());
+    }
+
+    private <T, P extends PendingEvent<T>> CompletableFuture<T> sendAwaited(
+            EslCommand command, P pending, Map<String, P> registry, String id, String event, Duration timeout) {
+        registry.put(id, pending);
+        Delivery delivery = pending.delivery(sessionState);
+        if (delivery == Delivery.BLOCKED) {
+            if (registry.remove(id, pending)) {
+                pending.fail(new CommandFailedException(command.describe(), "Event filters block " + event));
+            }
+            return Futures.relay(pending.future, Function.identity(), completions);
         }
-        sendRaw(message).whenComplete((reply, error) -> {
+        if (!timeout.isZero() || delivery == Delivery.UNKNOWN) {
+            scheduleTimeout(registry, id, pending, timeout.isZero() ? FILTERED_EVENT_TIMEOUT : timeout);
+        }
+        sendRaw(command).whenComplete((reply, error) -> {
             Throwable failure = error;
             if (failure == null) {
                 CommandReply commandReply = new CommandReply(reply);
                 if (!commandReply.isOk()) {
-                    failure = new CommandFailedException(message.describe(), commandReply.replyText());
+                    failure = new CommandFailedException(command.describe(), commandReply.replyText());
                 }
             }
-            if (failure != null && executes.remove(eventUuid, pending)) {
+            if (failure != null && registry.remove(id, pending)) {
                 pending.fail(failure);
             }
         });
-        return Futures.relay(pending.future, Function.identity(), worker);
+        return Futures.relay(pending.future, Function.identity(), completions);
+    }
+
+    // An in-flight command may already have run. Keep accepting its event if the filter changes again,
+    // but never leave it waiting forever if a filter suppressed its only completion notification.
+    private <P extends PendingEvent<?>> void boundFilteredWaits(Map<String, P> registry, Duration timeout) {
+        if (!timeout.isZero()) {
+            return;
+        }
+        registry.forEach((id, pending) -> {
+            if (pending.delivery(sessionState) != Delivery.ALLOWED) {
+                scheduleTimeout(registry, id, pending, FILTERED_EVENT_TIMEOUT);
+            }
+        });
+    }
+
+    private <P extends PendingEvent<?>> void scheduleTimeout(Map<String, P> registry, String id, P pending,
+                                                            Duration limit) {
+        synchronized (pending) {
+            if (!pending.future.isDone() && pending.timeoutTask == null) {
+                pending.timeoutTask = channel.eventLoop().schedule(() -> {
+                    if (registry.remove(id, pending)) {
+                        pending.fail(new CommandTimeoutException(pending.description(), limit));
+                    }
+                }, limit.toNanos(), TimeUnit.NANOSECONDS);
+            }
+        }
     }
 
     // ------------------------------------------------------------------ closing
@@ -453,21 +466,20 @@ public final class ChannelConnection implements ProtocolListener {
 
     // ------------------------------------------------------------------ pending registries
 
-    private static final class PendingJob {
-        final EslCommand.BgApi command;
-        final CompletableFuture<BackgroundJobResult> future = new CompletableFuture<>();
-        volatile ScheduledFuture<?> timeoutTask;
+    private abstract static class PendingEvent<T> {
+        final CompletableFuture<T> future = new CompletableFuture<>();
+        ScheduledFuture<?> timeoutTask;
 
-        PendingJob(EslCommand.BgApi command) {
-            this.command = command;
-        }
+        abstract String description();
 
-        void complete(BackgroundJobResult result) {
+        abstract Delivery delivery(SessionState state);
+
+        synchronized void complete(T result) {
             cancel();
             future.complete(result);
         }
 
-        void fail(Throwable cause) {
+        synchronized void fail(Throwable cause) {
             cancel();
             future.completeExceptionally(cause);
         }
@@ -480,12 +492,28 @@ public final class ChannelConnection implements ProtocolListener {
         }
     }
 
-    private static final class PendingExecute {
+    private static final class PendingJob extends PendingEvent<BackgroundJobResult> {
+        final EslCommand.BgApi command;
+
+        PendingJob(EslCommand.BgApi command) {
+            this.command = command;
+        }
+
+        @Override
+        String description() {
+            return "Background job " + command.jobUuid() + " (" + command.describe() + ")";
+        }
+
+        @Override
+        Delivery delivery(SessionState state) {
+            return state.jobDelivery(command.jobUuid());
+        }
+    }
+
+    private static final class PendingExecute extends PendingEvent<ExecuteResult> {
         final String uuid;
         final String application;
         final String eventUuid;
-        final CompletableFuture<ExecuteResult> future = new CompletableFuture<>();
-        volatile ScheduledFuture<?> timeoutTask;
 
         PendingExecute(String uuid, String application, String eventUuid) {
             this.uuid = uuid;
@@ -493,21 +521,14 @@ public final class ChannelConnection implements ProtocolListener {
             this.eventUuid = eventUuid;
         }
 
-        void complete(ExecuteResult result) {
-            cancel();
-            future.complete(result);
+        @Override
+        String description() {
+            return "Execution of " + application + " on " + uuid;
         }
 
-        void fail(Throwable cause) {
-            cancel();
-            future.completeExceptionally(cause);
-        }
-
-        private void cancel() {
-            ScheduledFuture<?> task = timeoutTask;
-            if (task != null) {
-                task.cancel(false);
-            }
+        @Override
+        Delivery delivery(SessionState state) {
+            return state.executeDelivery(uuid);
         }
     }
 }
